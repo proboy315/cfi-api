@@ -1,0 +1,29 @@
+{
+  "name": "ProBoy Public Login",
+  "description": "One file WhatsApp pairing login with an explicit channel follow choice and automatic device logout.",
+  "stack": "heroku-24",
+  "formation": {
+    "web": {
+      "quantity": 1,
+      "size": "basic"
+    }
+  },
+  "env": {
+    "LOGIN_SECRET": {
+      "description": "Signs login sessions and channel catalog snapshots.",
+      "generator": "secret"
+    },
+    "ALLOWED_ORIGINS": {
+      "description": "Comma separated website origins allowed to use the login API, for example https://example.com. Use * only if any website may embed it."
+    },
+    "NODE_ENV": {
+      "description": "Enables HTTPS redirects and production checks.",
+      "value": "production"
+    }
+  },
+  "keywords": [
+    "whatsapp",
+    "login",
+    "heroku"
+  ]
+}
