@@ -769,28 +769,37 @@ function embedClient() {
   var apiOrigin = scriptUrl.origin;
   var apiBase = apiOrigin + '/autologin/api';
   var siteOrigin = window.location.origin;
-  var storeKey = 'proboy_session_v2_' + scriptUrl.host;
+  var storeKey = 'proboy_session_v2_' + siteOrigin;
   var brand = (script.getAttribute('data-brand') || 'ProBoy Login').slice(0, 60);
   var redirect = script.getAttribute('data-redirect') || '';
+  var autoShow = script.getAttribute('data-autoshow') !== 'false';
   var extras = [];
   var frame = null;
+  var ready = false;
+  var pending = [];
+
   try {
     var parsed = JSON.parse(decodeURIComponent(script.getAttribute('data-channels') || '%5B%5D'));
     if (Array.isArray(parsed)) extras = parsed.filter(function (item) { return typeof item === 'string'; });
   } catch {}
 
-  // A fresh catalog request starts as soon as the script executes.
   fetch(apiBase + '/channels', { cache: 'no-store' })
-    .then(function (response) { return response.json(); })
+    .then(function (r) { return r.json(); })
     .then(function (data) {
       if (!data.success) return;
       window.proboyChannels = data.channels;
-      window.dispatchEvent(new CustomEvent('proboy_channels', { detail: data.channels }));
+      try { window.dispatchEvent(new CustomEvent('proboy_channels', { detail: data.channels })); } catch {}
     }).catch(function () {});
 
   function savedSession() {
-    try { return JSON.parse(localStorage.getItem(storeKey) || 'null'); } catch { return null; }
+    try {
+      var raw = localStorage.getItem(storeKey);
+      if (!raw) return null;
+      var data = JSON.parse(raw);
+      return data && typeof data.token === 'string' ? data : null;
+    } catch { return null; }
   }
+  function persist(session) { try { localStorage.setItem(storeKey, JSON.stringify(session)); } catch {} }
   function clearSession() {
     try { localStorage.removeItem(storeKey); } catch {}
     window.proboySession = null;
@@ -800,21 +809,23 @@ function embedClient() {
     try { window.dispatchEvent(new CustomEvent('proboy_login', { detail: session })); } catch {}
     try { if (typeof window.onProboyLogin === 'function') window.onProboyLogin(session); } catch {}
   }
+  function fireLogout() { try { window.dispatchEvent(new CustomEvent('proboy_logout')); } catch {} }
+  function flushPending(session) {
+    ready = true;
+    var list = pending;
+    pending = [];
+    list.forEach(function (cb) { try { cb(session); } catch {} });
+  }
   function safeRedirect() {
     if (!redirect) return;
     try {
       var target = new URL(redirect, window.location.href);
-      if (target.origin === siteOrigin && ['http:', 'https:'].includes(target.protocol)) {
-        window.location.assign(target.href);
-      }
+      if (target.origin === siteOrigin && ['http:', 'https:'].includes(target.protocol)) window.location.assign(target.href);
     } catch {}
   }
   function showFrame() {
     if (frame) return;
-    if (!document.body) {
-      document.addEventListener('DOMContentLoaded', showFrame, { once: true });
-      return;
-    }
+    if (!document.body) { document.addEventListener('DOMContentLoaded', showFrame, { once: true }); return; }
     frame = document.createElement('iframe');
     frame.src = apiOrigin + '/autologin/frame';
     frame.title = 'Secure WhatsApp login';
@@ -823,19 +834,34 @@ function embedClient() {
     frame.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;border:0;z-index:2147483647;background:#070a13';
     document.body.appendChild(frame);
   }
-  window.proboyLogout = function () {
-    clearSession();
-    try { window.dispatchEvent(new CustomEvent('proboy_logout')); } catch {}
-    showFrame();
-  };
+  function hideFrame() { if (frame) { frame.remove(); frame = null; } }
+  function logout() { clearSession(); fireLogout(); showFrame(); }
+
+  window.proboyLogout = logout;
   window.proboyShowLogin = showFrame;
+
+  window.ProboyAuth = {
+    isAuthenticated: function () { return !!window.proboySession; },
+    getSession: function () { return window.proboySession || null; },
+    login: showFrame,
+    logout: logout,
+    whenReady: function (cb) {
+      if (typeof cb !== 'function') return;
+      if (ready) { try { cb(window.proboySession); } catch {} }
+      else pending.push(cb);
+    },
+    onLogin: function (cb) {
+      if (typeof cb === 'function') window.addEventListener('proboy_login', function (e) { cb(e.detail); });
+    },
+    onLogout: function (cb) {
+      if (typeof cb === 'function') window.addEventListener('proboy_logout', cb);
+    }
+  };
 
   window.addEventListener('message', function (event) {
     if (event.origin !== apiOrigin || !frame || event.source !== frame.contentWindow || !event.data) return;
     if (event.data.type === 'proboy-ready') {
-      frame.contentWindow.postMessage({
-        type: 'proboy-config', brand: brand, channels: extras
-      }, apiOrigin);
+      frame.contentWindow.postMessage({ type: 'proboy-config', brand: brand, channels: extras }, apiOrigin);
       return;
     }
     if (event.data.type !== 'proboy-login') return;
@@ -846,40 +872,50 @@ function embedClient() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: incoming.token, siteOrigin: siteOrigin })
     })
-      .then(function (response) { return response.json(); })
+      .then(function (r) { return r.json(); })
       .then(function (data) {
         if (!data.success) return;
-        var session = {
-          token: incoming.token, number: data.number,
-          verifiedAt: data.verifiedAt, expiresAt: data.expiresAt
-        };
-        try { localStorage.setItem(storeKey, JSON.stringify(session)); } catch {}
+        var session = { token: incoming.token, number: data.number, verifiedAt: data.verifiedAt, expiresAt: data.expiresAt };
+        persist(session);
         fireLogin(session);
-        if (frame) { frame.remove(); frame = null; }
+        flushPending(session);
+        hideFrame();
         safeRedirect();
       }).catch(function () {});
   });
 
   var saved = savedSession();
-  if (saved?.token && saved.expiresAt > Date.now()) {
+  if (saved && saved.expiresAt > Date.now()) {
+    fireLogin(saved);
+    flushPending(saved);
+    safeRedirect();
+    hideFrame();
     fetch(apiBase + '/session', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: saved.token, siteOrigin: siteOrigin })
     })
-      .then(function (response) { return response.json(); })
+      .then(function (response) {
+        if (response.status === 401 || response.status === 410) {
+          clearSession();
+          fireLogout();
+          if (autoShow) showFrame();
+          return null;
+        }
+        return response.json();
+      })
       .then(function (data) {
-        if (!data.success) throw new Error('Expired session');
+        if (!data || !data.success) return;
         saved.number = data.number;
         saved.verifiedAt = data.verifiedAt;
         saved.expiresAt = data.expiresAt;
-        fireLogin(saved);
-        safeRedirect();
+        persist(saved);
       })
-      .catch(function () { clearSession(); showFrame(); });
+      .catch(function () {});
   } else {
     clearSession();
-    showFrame();
+    flushPending(null);
+    if (autoShow) showFrame();
   }
 }
 
